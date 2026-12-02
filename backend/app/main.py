@@ -6,6 +6,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.core.config import get_settings
+from app.core.content_lockdown import PrivateContentLockdownMiddleware
 from app.db import Base, SessionLocal, engine
 from app.routers import analytics, assets, auth, backup, content, diagnostics, exams, health, learn, mocks, planner, practice, review, revision
 from app.services.content_audit import collect_content_audit
@@ -108,6 +109,8 @@ allowed_origins = sorted(
     PUBLIC_FRONTEND_ORIGINS
     | {origin.strip().rstrip("/") for origin in settings.cors_origins.split(",") if origin.strip()}
 )
+
+app.add_middleware(PrivateContentLockdownMiddleware, enabled=settings.private_content_lockdown)
 
 app.add_middleware(
     CORSMiddleware,
