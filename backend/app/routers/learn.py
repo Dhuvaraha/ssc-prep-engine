@@ -3,7 +3,8 @@ from sqlalchemy import case, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.db import get_db
-from app.models import Lesson, LessonBlock, Question, QuestionArchetype, Subject, Topic
+from app.deps import get_current_user
+from app.models import Lesson, LessonBlock, Question, QuestionArchetype, Subject, Topic, User
 from app.schemas import (
     LessonBlockOut,
     LessonOut,
@@ -103,7 +104,11 @@ def _representative_solved_examples(
 
 
 @router.get("/topics/{topic_id}/lessons", response_model=list[LessonOut])
-def topic_lessons(topic_id: int, db: Session = Depends(get_db)):
+def topic_lessons(
+    topic_id: int,
+    db: Session = Depends(get_db),
+    _user: User = Depends(get_current_user),
+):
     topic = db.get(Topic, topic_id)
     if not topic:
         raise HTTPException(status_code=404, detail="Topic not found")
@@ -117,7 +122,11 @@ def topic_lessons(topic_id: int, db: Session = Depends(get_db)):
 
 
 @router.get("/lessons/{lesson_id}", response_model=LessonOut)
-def get_lesson(lesson_id: int, db: Session = Depends(get_db)):
+def get_lesson(
+    lesson_id: int,
+    db: Session = Depends(get_db),
+    _user: User = Depends(get_current_user),
+):
     lesson = db.get(Lesson, lesson_id)
     if not lesson or not lesson.is_published:
         raise HTTPException(status_code=404, detail="Lesson not found")
@@ -125,7 +134,11 @@ def get_lesson(lesson_id: int, db: Session = Depends(get_db)):
 
 
 @router.get("/topics/{topic_id}/package")
-def topic_package(topic_id: int, db: Session = Depends(get_db)):
+def topic_package(
+    topic_id: int,
+    db: Session = Depends(get_db),
+    _user: User = Depends(get_current_user),
+):
     topic = db.get(Topic, topic_id)
     if not topic:
         raise HTTPException(status_code=404, detail="Topic not found")

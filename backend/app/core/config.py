@@ -12,6 +12,14 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:5173"
     reviewer_emails: str = ""
     registration_enabled: bool = True
+    # Temporary, in-memory sign-in throttling (see app/core/login_throttle.py).
+    login_throttle_enabled: bool = True
+    login_max_failures_per_account: int = 5
+    login_max_failures_per_ip: int = 20
+    login_throttle_window_seconds: int = 900
+    # Number of reverse proxies in front of the app that append to
+    # X-Forwarded-For. 0 (default) ignores forwarded headers entirely.
+    trusted_proxy_hops: int = 0
     content_audit_on_startup: bool = False
     apply_content_repair_on_startup: bool = False
     run_learner_canary_on_startup: bool = False

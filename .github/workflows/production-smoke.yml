@@ -16,7 +16,7 @@ permissions:
 jobs:
   production-smoke:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - name: Wait for production rollout
         run: sleep 90
@@ -58,6 +58,59 @@ jobs:
             grep -qi "^access-control-allow-credentials: true" /tmp/cors_headers
           done
 
+      - name: Verify lesson routes require authentication
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+          HEAD_COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          set -euo pipefail
+          API="https://ssc-prep-engine-api.onrender.com"
+          expected="$(printf '%s' "$EXPECTED_SHA" | tr 'A-F' 'a-f')"
+
+          # A push whose message carries the repository's [skip render] marker
+          # intentionally does not redeploy the API, so the API legitimately
+          # reports an older commit. Even then it must report a REAL commit SHA
+          # ("unknown", empty or a missing header never count as verified).
+          skip_render=false
+          case "$HEAD_COMMIT_MESSAGE" in *"[skip render]"*) skip_render=true ;; esac
+
+          # Render can take longer than the fixed wait above, so poll (up to
+          # ~10 minutes) for the API to report the commit being verified.
+          release=""
+          for attempt in $(seq 1 30); do
+            release="$(curl --max-time 20 -sS -D - -o /dev/null "$API/health" \
+              | tr -d '\r' \
+              | awk -F': ' 'tolower($1)=="x-ssc-release" {print $2}' \
+              | tr 'A-F' 'a-f')" || true
+            if [ "$skip_render" = true ]; then
+              printf '%s' "$release" | grep -Eq '^[0-9a-f]{40}$' && break
+            else
+              [ "$release" = "$expected" ] && break
+            fi
+            echo "Waiting for API release ${expected} (reports '${release:-none}', attempt $attempt)"
+            sleep 20
+          done
+          if [ "$skip_render" = true ]; then
+            printf '%s' "$release" | grep -Eq '^[0-9a-f]{40}$' \
+              || { echo "API release '${release:-none}' is not a commit SHA (unknown, empty or missing header)"; exit 1; }
+            echo "Deployment skipped by commit message; API reports older release $release"
+          else
+            [ "$release" = "$expected" ] \
+              || { echo "API reports release '${release:-none}', expected $expected (stale, unknown or not deployed)"; exit 1; }
+            echo "API release matches this commit: $release"
+          fi
+
+          # Anonymous callers must be rejected and the rejection must not be
+          # cacheable. One request per route, body discarded; this check never
+          # reads or logs lesson content.
+          for path in /api/v1/learn/topics/28/package /api/v1/learn/topics/28/lessons /api/v1/learn/lessons/1; do
+            code="$(curl --max-time 20 -sS -D /tmp/learn_headers -o /dev/null -w '%{http_code}' "$API$path")"
+            test "$code" = "401" || { echo "Anonymous GET $path returned $code (expected 401)"; exit 1; }
+            grep -qi '^cache-control: private, no-store' /tmp/learn_headers \
+              || { echo "Response for $path is missing Cache-Control: private, no-store"; exit 1; }
+          done
+
       - name: Measure warm learner API latency
         shell: bash
         run: |
@@ -94,4 +147,3 @@ jobs:
 
           measure health "$API/health"
           measure content_tree "$API/api/v1/content/tree?exam_slug=ssc-cgl-tier-1"
-          measure lesson_package "$API/api/v1/learn/topics/28/package"
