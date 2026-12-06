@@ -31,7 +31,7 @@ export default function App() {
         <Route path="/login" element={<AuthPage />} />
         <Route path="/analytics" element={<RequireAuth><AnalyticsPage /></RequireAuth>} />
         <Route path="/learn" element={<LearnPage />} />
-        <Route path="/learn/topic/:topicId" element={<LessonPage />} />
+        <Route path="/learn/topic/:topicId" element={<RequireAuth><LessonPage /></RequireAuth>} />
         <Route path="/practice" element={<RequireAuth><PracticePage /></RequireAuth>} />
         <Route path="/planner" element={<RequireAuth><PlannerPage /></RequireAuth>} />
         <Route path="/mocks" element={<RequireAuth><MockPage /></RequireAuth>} />
