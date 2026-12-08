@@ -40,3 +40,11 @@ export function beginSessionExpiry(returnPath: string): boolean {
 export function resetSessionExpiryState(): void {
   expiryRedirectPending = false;
 }
+
+/** Tell the app the session ended (used by 401s, token expiry and cross-tab sign-out). */
+export function announceSessionExpired(): void {
+  const next = window.location.pathname + window.location.search + window.location.hash;
+  if (beginSessionExpiry(next)) {
+    window.dispatchEvent(new CustomEvent(SESSION_EXPIRED_EVENT, {detail: {next}}));
+  }
+}

@@ -1,8 +1,12 @@
-import { clearToken } from "./auth";
 import {
-  SESSION_EXPIRED_EVENT,
-  beginSessionExpiry,
-} from "./session";
+  clearToken,
+  getToken,
+  isTokenExpired,
+  purgeLegacyPrivateStorage,
+  subscribeTokenChange,
+  tokenExpiresAt,
+} from "./auth";
+import { announceSessionExpired } from "./session";
 
 export const API_BASE = import.meta.env.VITE_API_BASE_URL ?? "http://localhost:8000/api/v1";
 
@@ -13,18 +17,17 @@ function authHeaders(): HeadersInit {
 
 async function sessionFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
   const headers = new Headers(init.headers);
-  const authenticatedRequest = headers.has("Authorization");
+  const tokenUsed = headers.get("Authorization");
+  const authenticatedRequest = tokenUsed !== null;
   const response = await window.fetch(input, init);
 
-  if (response.status === 401 && authenticatedRequest) {
+  // A late 401 for a token that is no longer the current one (the user signed
+  // out or switched account while the request was in flight) must not end the
+  // CURRENT session.
+  if (response.status === 401 && authenticatedRequest && tokenUsed === "Bearer " + getToken()) {
     clearToken();
     invalidatePrivateDataCache();
-    const next = window.location.pathname + window.location.search + window.location.hash;
-    if (beginSessionExpiry(next)) {
-      window.dispatchEvent(
-        new CustomEvent(SESSION_EXPIRED_EVENT, {detail: {next}}),
-      );
-    }
+    announceSessionExpired();
   }
 
   // A successful write makes snapshot APIs stale; never serve stale private
@@ -44,6 +47,17 @@ const privateDataCache = new Map<string, CacheEnvelope<unknown>>();
 const privateDataInflight = new Map<string, Promise<unknown>>();
 let privateCacheOwner: string | null = null;
 let privateCacheGeneration = 0;
+// Bumped only when the signed-in session itself ends or changes (sign-out,
+// account switch, expiry, cross-tab change). Unlike the cache generation it is
+// NOT bumped by ordinary writes, so a write never discards an unrelated read.
+let privateSessionEpoch = 0;
+const privateControllers = new Set<AbortController>();
+
+function endPrivateSession(): void {
+  privateSessionEpoch += 1;
+  privateControllers.forEach((controller) => controller.abort());
+  privateControllers.clear();
+}
 
 export function invalidatePrivateDataCache(): void {
   privateCacheGeneration += 1;
@@ -52,9 +66,63 @@ export function invalidatePrivateDataCache(): void {
   privateCacheOwner = localStorage.getItem("ssc_prep_token");
 }
 
+// Private snapshots must not outlive the session that fetched them: drop them
+// eagerly on sign-in, sign-out and expiry, and remove any answer-bearing lesson
+// packages that earlier releases persisted in browser storage.
+subscribeTokenChange(() => {
+  endPrivateSession();
+  invalidatePrivateDataCache();
+  scheduleExpiryCheck();
+});
+purgeLegacyPrivateStorage();
+
+// Sessions also end without any API request: the token's own expiry, and a
+// sign-out or account change made in another tab.
+const MAX_TIMER_MS = 2_000_000_000;
+let expiryTimer: ReturnType<typeof setTimeout> | null = null;
+
+function expireSessionIfNeeded(): boolean {
+  const token = getToken();
+  if (!token || !isTokenExpired(token)) return false;
+  clearToken(); // ends the private session, purges storage, reschedules
+  announceSessionExpired();
+  return true;
+}
+
+function scheduleExpiryCheck(): void {
+  if (expiryTimer !== null) {
+    clearTimeout(expiryTimer);
+    expiryTimer = null;
+  }
+  const expiresAt = tokenExpiresAt(getToken());
+  if (expiresAt === null) return;
+  const delay = Math.min(Math.max(expiresAt - Date.now(), 0) + 250, MAX_TIMER_MS);
+  expiryTimer = setTimeout(() => {
+    expiryTimer = null;
+    if (!expireSessionIfNeeded()) scheduleExpiryCheck();
+  }, delay);
+}
+
+if (typeof window !== "undefined") {
+  window.addEventListener("storage", (event: StorageEvent) => {
+    if (event.key !== null && event.key !== "ssc_prep_token") return;
+    endPrivateSession();
+    invalidatePrivateDataCache();
+    purgeLegacyPrivateStorage();
+    scheduleExpiryCheck();
+    if (!getToken()) announceSessionExpired();
+  });
+  // Timers can be throttled or paused (background tab, sleeping laptop).
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") expireSessionIfNeeded();
+  });
+  scheduleExpiryCheck();
+}
+
 function privateCacheSession(): string | null {
   const token = localStorage.getItem("ssc_prep_token");
   if (token !== privateCacheOwner) {
+    endPrivateSession();
     privateCacheGeneration += 1;
     privateDataCache.clear();
     privateDataInflight.clear();
@@ -64,8 +132,12 @@ function privateCacheSession(): string | null {
 }
 
 function fetchPrivateCachedJson<T>(key: string, url: string, ttlMs: number): Promise<T> {
+  if (expireSessionIfNeeded()) {
+    return Promise.reject(new Error("Your session has expired. Sign in again."));
+  }
   const owner = privateCacheSession();
   const generation = privateCacheGeneration;
+  const epoch = privateSessionEpoch;
   if (!owner) return Promise.reject(new Error("Sign in to load this page"));
 
   const cached = privateDataCache.get(key) as CacheEnvelope<T> | undefined;
@@ -74,19 +146,31 @@ function fetchPrivateCachedJson<T>(key: string, url: string, ttlMs: number): Pro
   const inflight = privateDataInflight.get(key) as Promise<T> | undefined;
   if (inflight) return inflight;
 
-  const request = sessionFetch(url, {headers: authHeaders()})
+  const controller = new AbortController();
+  privateControllers.add(controller);
+  const request = sessionFetch(url, {
+    headers: {Authorization: "Bearer " + owner},
+    signal: controller.signal,
+  })
     .then(async (response) => {
       if (!response.ok) {
         const error = await response.json().catch(() => null);
         throw new Error(error?.detail ?? "Failed to load study data");
       }
       const value = await response.json() as T;
-      if (privateCacheSession() === owner && generation === privateCacheGeneration) {
+      // The session may have ended or changed while the request was in flight.
+      // Such a response belongs to the OLD session: never cache it and never
+      // hand it to a caller that may now be showing a different session.
+      if (privateCacheSession() !== owner || epoch !== privateSessionEpoch) {
+        throw new Error("Your session changed while this page was loading. Reload to continue.");
+      }
+      if (generation === privateCacheGeneration) {
         privateDataCache.set(key, {value, expires_at: Date.now() + ttlMs});
       }
       return value;
     })
     .finally(() => {
+      privateControllers.delete(controller);
       if (privateDataInflight.get(key) === request) privateDataInflight.delete(key);
     });
   privateDataInflight.set(key, request);
@@ -347,7 +431,11 @@ export async function fetchContentTree(): Promise<ContentTree> {
 }
 
 export async function fetchTopicLessons(topicId: number): Promise<Lesson[]> {
-  const response = await sessionFetch(API_BASE + "/learn/topics/" + topicId + "/lessons");
+  if (!getToken()) throw new Error("Sign in to load this page");
+  const response = await sessionFetch(
+    API_BASE + "/learn/topics/" + topicId + "/lessons",
+    {headers: authHeaders()},
+  );
   if (!response.ok) throw new Error("Failed to load lessons");
   return response.json();
 }
@@ -1008,15 +1096,19 @@ export type TopicPackage = {
   solved_examples: SolvedExample[];
 };
 
+// Lesson packages carry answer keys and explanations. They are authenticated
+// and held in the owner-bound RAM cache only: never in sessionStorage or
+// localStorage, and dropped on sign-out, expiry or account change.
 export async function fetchTopicPackage(topicId: number): Promise<TopicPackage> {
-  return fetchCachedJson<TopicPackage>(
-    "ssc_topic_package_v3_" + topicId,
+  return fetchPrivateCachedJson<TopicPackage>(
+    "topic_package_" + topicId,
     API_BASE + "/learn/topics/" + topicId + "/package",
     30 * 60 * 1000,
   );
 }
 
 export function prefetchTopicPackage(topicId: number): void {
+  if (!getToken()) return;
   void fetchTopicPackage(topicId).catch(() => undefined);
 }
 
