@@ -2,10 +2,12 @@ import json
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.core.config import get_settings
+from app.core.release import current_release_id
+from app.core.startup_guard import assert_safe_jwt_secret
 from app.db import Base, SessionLocal, engine
 from app.routers import analytics, assets, auth, backup, content, diagnostics, exams, health, learn, mocks, planner, practice, review, revision
 from app.services.content_audit import collect_content_audit
@@ -63,6 +65,9 @@ def run_startup_content_checks(db) -> None:
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    # Refuse to serve production traffic with a default or placeholder signing
+    # secret. SQLite development and the test-suite are unaffected.
+    assert_safe_jwt_secret(jwt_secret=settings.jwt_secret, database_url=settings.database_url)
     Base.metadata.create_all(engine)
 
     db = SessionLocal()
@@ -131,6 +136,19 @@ app.include_router(planner.router, prefix="/api/v1")
 app.include_router(backup.router, prefix="/api/v1")
 app.include_router(review.router, prefix="/api/v1")
 app.include_router(assets.router, prefix="/api/v1")
+
+
+@app.middleware("http")
+async def release_and_cache_headers(request: Request, call_next):
+    response = await call_next(request)
+    # Identifies the deployed build (a commit SHA or "unknown"); no secrets.
+    response.headers["X-SSC-Release"] = current_release_id()
+    if request.url.path.startswith("/api/v1/"):
+        # API responses can carry tokens, learner data or answer keys; they
+        # must never be stored by browsers, proxies or CDNs.
+        response.headers["Cache-Control"] = "private, no-store"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
 
 
 @app.get("/")
